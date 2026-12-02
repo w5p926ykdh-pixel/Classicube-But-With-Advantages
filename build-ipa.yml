@@ -1,0 +1,83 @@
+name: Build ClassiCube iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Repository path to the source ZIP'
+        required: false
+        default: 'ClassiCube-iOS-ClientHax-Source.zip'
+        type: string
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '**.zip'
+      - '.github/workflows/build-ipa.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Find and extract source ZIP
+        shell: bash
+        env:
+          ZIP_PATH: ${{ inputs.zip_path || 'ClassiCube-iOS-ClientHax-Source.zip' }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$ZIP_PATH" ]]; then
+            echo "Source ZIP not found: $ZIP_PATH"
+            echo "Commit the ZIP to the repository, or set zip_path to its repository path."
+            exit 1
+          fi
+          mkdir -p source
+          unzip -q "$ZIP_PATH" -d source
+          ROOT="$(find source -mindepth 1 -maxdepth 2 -type f -name Makefile -print -quit | xargs -r dirname)"
+          if [[ -z "$ROOT" || ! -f "$ROOT/misc/ios/Makefile" ]]; then
+            echo "Could not find the ClassiCube iOS Makefile in the extracted ZIP."
+            find source -maxdepth 4 -type f -name Makefile -print
+            exit 1
+          fi
+          echo "SOURCE_ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Select Xcode and detect iOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE_PATH="$(xcode-select -p)"
+          echo "Using Xcode at: $XCODE_PATH"
+          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "IOS_SDK_VERSION=$SDK_VERSION" >> "$GITHUB_ENV"
+          echo "XCODE_APP=$(basename "$(dirname "$(dirname "$XCODE_PATH")")")" >> "$GITHUB_ENV"
+
+      - name: Build unsigned iOS IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_ROOT"
+          make ios XCODE_APP="$XCODE_APP" IOS_SDK_VERSION="$IOS_SDK_VERSION"
+          IPA="ClassiCube-iPhoneOS.ipa"
+          if [[ ! -f "$IPA" ]]; then
+            echo "Build finished but $IPA was not produced."
+            find . -maxdepth 4 -name '*.ipa' -print
+            exit 1
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$IPA" "$GITHUB_WORKSPACE/output/ClassiCube.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClassiCube-iOS-unsigned-IPA
+          path: output/ClassiCube.ipa
+          if-no-files-found: error
+          retention-days: 14
