@@ -75,9 +75,18 @@ jobs:
           text = text.replace(old_all, new_all, 1)
 
           old_app_rule = """$(BUILD_DIR_APP)/$(TARGET): $(BUILD_DIR_32)/$(TARGET) $(BUILD_DIR_64)/$(TARGET)
-\t$(LIPO) -create $^ -output $@"""
-          new_app_rule = """$(BUILD_DIR_APP)/$(TARGET): $(BUILD_DIR_64)/$(TARGET)
-\tcp $< $@"""
+          tab = chr(9)
+          old_app_rule = (
+              "$(BUILD_DIR_APP)/$(TARGET): "
+              "$(BUILD_DIR_32)/$(TARGET) "
+              "$(BUILD_DIR_64)/$(TARGET)\n"
+              + tab + "$(LIPO) -create $^ -output $@"
+          )
+          new_app_rule = (
+              "$(BUILD_DIR_APP)/$(TARGET): "
+              "$(BUILD_DIR_64)/$(TARGET)\n"
+              + tab + "cp $< $@"
+          )
           if old_app_rule not in text:
               raise SystemExit("Expected universal-binary link rule was not found.")
           text = text.replace(old_app_rule, new_app_rule, 1)
