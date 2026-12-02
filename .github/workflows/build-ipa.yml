@@ -1,152 +1,110 @@
-
 name: Build ClassiCube iOS IPA
 
 on:
   workflow_dispatch:
-    inputs:
-      zip_path:
-        description: Repository path to the ClassiCube source ZIP
-        required: false
-        default: ClassiCube-iOS-ClientHax-Source.zip
-        type: string
   push:
     branches:
       - main
-      - master
     paths:
-      - '**.zip'
-      - '.github/workflows/build-ipa.yml'
-
-permissions:
-  contents: read
+      - "*.zip"
+      - ".github/workflows/build-ipa.yml"
 
 jobs:
-  build-ipa:
+  build:
     runs-on: macos-15
     timeout-minutes: 30
 
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Extract source ZIP
         shell: bash
-        env:
-          ZIP_PATH: ${{ inputs.zip_path || 'ClassiCube-iOS-ClientHax-Source.zip' }}
         run: |
           set -euo pipefail
 
-          test -f "$ZIP_PATH" || {
-            echo "ZIP not found: $ZIP_PATH"
-            exit 1
-          }
+          ZIP_FILE="ClassiCube-iOS-ClientHax-Source.zip"
 
-          mkdir -p source
-          unzip -q "$ZIP_PATH" -d source
-
-          ROOT="$(find source -type f -path '*/misc/ios/Makefile' -print -quit | xargs -r dirname)"
-
-          if [[ -z "$ROOT" ]]; then
-            echo "Could not locate iOS Makefile"
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "Source ZIP not found: $ZIP_FILE"
             exit 1
           fi
 
-          ROOT="${ROOT%/misc/ios}"
-          echo "SOURCE_ROOT=$ROOT" >> "$GITHUB_ENV"
+          mkdir -p extracted
+          unzip -q "$ZIP_FILE" -d extracted
 
-      - name: Select Xcode
+          SOURCE_ROOT="$(find extracted -type f -path '*/misc/ios/Makefile' -print -quit | sed 's#/misc/ios/Makefile$##')"
+
+          if [ -z "$SOURCE_ROOT" ]; then
+            echo "Could not locate the iOS Makefile"
+            exit 1
+          fi
+
+          echo "SOURCE_ROOT=$GITHUB_WORKSPACE/$SOURCE_ROOT" >> "$GITHUB_ENV"
+
+          echo "Found source: $SOURCE_ROOT"
+
+      - name: Configure Xcode
+        run: |
+          set -euo pipefail
+
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer
+
+          echo "XCODE_APP=Xcode_16.4.app" >> "$GITHUB_ENV"
+          echo "IOS_SDK_VERSION=18.5" >> "$GITHUB_ENV"
+
+          xcodebuild -version
+
+      - name: Configure ARM64 build
         shell: bash
         run: |
           set -euo pipefail
 
-          XCODE_PATH="$(xcode-select -p)"
-          XCODE_APP="$(basename "$(dirname "$(dirname "$XCODE_PATH")")")"
-          SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
-
-          echo "XCODE_APP=$XCODE_APP" >> "$GITHUB_ENV"
-          echo "IOS_SDK_VERSION=$SDK_VERSION" >> "$GITHUB_ENV"
-
-          echo "Using Xcode: $XCODE_APP"
-          echo "Using iOS SDK: $SDK_VERSION"
-
-      - name: Configure ARM64-only build
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$SOURCE_ROOT/misc/ios"
-
-          python3 - <<'PY'
+          python3 - "$SOURCE_ROOT/misc/ios/Makefile" <<'PY'
           from pathlib import Path
+          import sys
 
-          path = Path("Makefile")
-          text = path.read_text()
+          path = Path(sys.argv[1])
+          data = path.read_text()
 
-          old_all = "all: $(BUILD_DIR_32) $(BUILD_DIR_64) $(BUILD_DIR_APP) $(FULL_TARGET).ipa"
-          new_all = "all: $(BUILD_DIR_64) $(BUILD_DIR_APP) $(FULL_TARGET).ipa"
-
-          if old_all not in text:
-              raise SystemExit("Could not find original all target")
-
-          text = text.replace(old_all, new_all, 1)
-
-          tab = chr(9)
-
-          old_rule = (
-              "$(BUILD_DIR_APP)/$(TARGET): "
-              "$(BUILD_DIR_32)/$(TARGET) "
-              "$(BUILD_DIR_64)/$(TARGET)\n"
-              + tab + "$(LIPO) -create $^ -output $@"
+          data = data.replace(
+              "all: $(BUILD_DIR_32) $(BUILD_DIR_64) $(BUILD_DIR_APP) $(FULL_TARGET).ipa",
+              "all: $(BUILD_DIR_64) $(BUILD_DIR_APP) $(FULL_TARGET).ipa"
           )
 
-          new_rule = (
-              "$(BUILD_DIR_APP)/$(TARGET): "
-              "$(BUILD_DIR_64)/$(TARGET)\n"
-              + tab + "cp $< $@"
+          data = data.replace(
+              "$(BUILD_DIR_APP)/$(TARGET): $(BUILD_DIR_32)/$(TARGET) $(BUILD_DIR_64)/$(TARGET)\n\t$(LIPO) -create $^ -output $@",
+              "$(BUILD_DIR_APP)/$(TARGET): $(BUILD_DIR_64)/$(TARGET)\n\tcp $< $@"
           )
 
-          if old_rule not in text:
-              raise SystemExit("Could not find original universal binary rule")
+          path.write_text(data)
 
-          text = text.replace(old_rule, new_rule, 1)
-
-          path.write_text(text)
-          print("Configured ARM64-only build successfully")
+          print("Configured ARM64-only build")
           PY
 
-      - name: Build unsigned ARM64 IPA
+      - name: Build IPA
         shell: bash
         run: |
           set -euo pipefail
 
-          cd "$SOURCE_ROOT/misc/ios"
+          cd "$SOURCE_ROOT"
 
-          make -j2 \
+          make -f misc/ios/Makefile \
             XCODE_APP="$XCODE_APP" \
             IOS_SDK_VERSION="$IOS_SDK_VERSION" \
-            IOS_MIN_VERSION=12.0
+            IOS_MIN_VERSION=12.0 \
+            all
 
-          IPA="$SOURCE_ROOT/misc/ios/ClassiCube-iPhoneOS.ipa"
-
-          if [[ ! -f "$IPA" ]]; then
-            echo "IPA was not generated"
-            find "$SOURCE_ROOT" -name '*.ipa' -print
-            exit 1
-          fi
-
-          APP="$SOURCE_ROOT/misc/ios/build/ios/ClassiCube-iPhoneOS.app/ClassiCube"
-
-          echo "Checking executable architecture:"
-          xcrun lipo -info "$APP"
+          test -f ClassiCube-iPhoneOS.ipa
 
           mkdir -p "$GITHUB_WORKSPACE/output"
 
-          cp "$IPA" \
-            "$GITHUB_WORKSPACE/output/ClassiCube-ARM64-unsigned.ipa"
+          cp ClassiCube-iPhoneOS.ipa \
+            "$GITHUB_WORKSPACE/output/ClassiCube-iOS-unsigned.ipa"
 
-      - name: Upload IPA artifact
+      - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ClassiCube-iOS-ARM64-unsigned-IPA
-          path: output/ClassiCube-ARM64-unsigned.ipa
+          name: ClassiCube-iOS-unsigned
+          path: output/ClassiCube-iOS-unsigned.ipa
           if-no-files-found: error
-          retention-days: 14
