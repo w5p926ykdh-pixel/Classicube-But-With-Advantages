@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       zip_path:
-        description: 'Repository path to the source ZIP'
+        description: Repository path to the ClassiCube source ZIP
         required: false
-        default: 'ClassiCube-iOS-ClientHax-Source.zip'
+        default: ClassiCube-iOS-ClientHax-Source.zip
         type: string
   push:
     branches:
@@ -28,56 +28,101 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Find and extract source ZIP
+      - name: Extract source ZIP
         shell: bash
         env:
           ZIP_PATH: ${{ inputs.zip_path || 'ClassiCube-iOS-ClientHax-Source.zip' }}
         run: |
           set -euo pipefail
-          if [[ ! -f "$ZIP_PATH" ]]; then
-            echo "Source ZIP not found: $ZIP_PATH"
-            echo "Commit the ZIP to the repository, or set zip_path to its repository path."
-            exit 1
-          fi
+          test -f "$ZIP_PATH" || { echo "ZIP not found: $ZIP_PATH"; exit 1; }
           mkdir -p source
           unzip -q "$ZIP_PATH" -d source
-          ROOT="$(find source -mindepth 1 -maxdepth 2 -type f -name Makefile -print -quit | xargs -r dirname)"
-          if [[ -z "$ROOT" || ! -f "$ROOT/misc/ios/Makefile" ]]; then
-            echo "Could not find the ClassiCube iOS Makefile in the extracted ZIP."
-            find source -maxdepth 4 -type f -name Makefile -print
+          ROOT="$(find source -type f -path '*/misc/ios/Makefile' -print -quit | xargs -r dirname)"
+          if [[ -z "$ROOT" ]]; then
+            echo "Could not locate misc/ios/Makefile in the ZIP."
             exit 1
           fi
+          ROOT="${ROOT%/misc/ios}"
           echo "SOURCE_ROOT=$ROOT" >> "$GITHUB_ENV"
 
-      - name: Select Xcode and detect iOS SDK
+      - name: Select Xcode
         shell: bash
         run: |
           set -euo pipefail
+          xcode-select -p
+          xcrun --sdk iphoneos --show-sdk-version
           XCODE_PATH="$(xcode-select -p)"
-          echo "Using Xcode at: $XCODE_PATH"
+          XCODE_APP="$(basename "$(dirname "$(dirname "$XCODE_PATH")")")"
           SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "XCODE_APP=$XCODE_APP" >> "$GITHUB_ENV"
           echo "IOS_SDK_VERSION=$SDK_VERSION" >> "$GITHUB_ENV"
-          echo "XCODE_APP=$(basename "$(dirname "$(dirname "$XCODE_PATH")")")" >> "$GITHUB_ENV"
 
-      - name: Build unsigned iOS IPA
+      - name: Configure ARM64-only iOS build
         shell: bash
         run: |
           set -euo pipefail
-          cd "$SOURCE_ROOT"
-          make ios XCODE_APP="$XCODE_APP" IOS_SDK_VERSION="$IOS_SDK_VERSION"
-          IPA="ClassiCube-iPhoneOS.ipa"
+          cd "$SOURCE_ROOT/misc/ios"
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("Makefile")
+          text = path.read_text()
+
+          old_all = "all: $(BUILD_DIR_32) $(BUILD_DIR_64) $(BUILD_DIR_APP) $(FULL_TARGET).ipa"
+          new_all = "all: $(BUILD_DIR_64) $(BUILD_DIR_APP) $(FULL_TARGET).ipa"
+          if old_all not in text:
+              raise SystemExit("Expected upstream iOS Makefile 'all' target was not found.")
+          text = text.replace(old_all, new_all, 1)
+
+          old_app_rule = """$(BUILD_DIR_APP)/$(TARGET): $(BUILD_DIR_32)/$(TARGET) $(BUILD_DIR_64)/$(TARGET)
+\t$(LIPO) -create $^ -output $@"""
+          new_app_rule = """$(BUILD_DIR_APP)/$(TARGET): $(BUILD_DIR_64)/$(TARGET)
+\tcp $< $@"""
+          if old_app_rule not in text:
+              raise SystemExit("Expected universal-binary link rule was not found.")
+          text = text.replace(old_app_rule, new_app_rule, 1)
+
+          start = text.index("#---------------------------------------------------------------------------------\\n# 32 bit object generation")
+          end = text.index("#---------------------------------------------------------------------------------\\n# 64 bit object generation", start)
+          text = text[:start] + text[end:]
+
+          text = text.replace(
+              "include $(wildcard $(DEPFILES_32))\\n",
+              ""
+          )
+          path.write_text(text)
+          PY
+
+          # Modern iOS SDKs do not support the old iOS 6 deployment target.
+          sed -i '' 's/^IOS_MIN_VERSION ?= 6.0$/IOS_MIN_VERSION ?= 12.0/' Makefile
+
+      - name: Build unsigned ARM64 IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_ROOT/misc/ios"
+          make -j2 \
+            XCODE_APP="$XCODE_APP" \
+            IOS_SDK_VERSION="$IOS_SDK_VERSION" \
+            IOS_MIN_VERSION=12.0
+
+          IPA="$SOURCE_ROOT/misc/ios/ClassiCube-iPhoneOS.ipa"
           if [[ ! -f "$IPA" ]]; then
-            echo "Build finished but $IPA was not produced."
-            find . -maxdepth 4 -name '*.ipa' -print
+            echo "Build did not produce the expected IPA."
+            find "$SOURCE_ROOT" -name '*.ipa' -print
             exit 1
           fi
+
           mkdir -p "$GITHUB_WORKSPACE/output"
-          cp "$IPA" "$GITHUB_WORKSPACE/output/ClassiCube.ipa"
+          cp "$IPA" "$GITHUB_WORKSPACE/output/ClassiCube-ARM64-unsigned.ipa"
+
+          echo "Built executable architectures:"
+          xcrun lipo -info "$SOURCE_ROOT/misc/ios/build/ios/ClassiCube-iPhoneOS.app/ClassiCube"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ClassiCube-iOS-unsigned-IPA
-          path: output/ClassiCube.ipa
+          name: ClassiCube-iOS-ARM64-unsigned-IPA
+          path: output/ClassiCube-ARM64-unsigned.ipa
           if-no-files-found: error
           retention-days: 14
